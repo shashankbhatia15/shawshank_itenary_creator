@@ -98,17 +98,39 @@ cleanupExpiredCache();
  * @returns A user-friendly error string.
  */
 function parseApiError(error: unknown, context: string): string {
-  console.error(`Error ${context}:`, error);
+  const errorDetails = typeof error === 'object' && error !== null
+    ? error as { message?: unknown; code?: unknown; status?: unknown }
+    : undefined;
+  const message = error instanceof Error
+    ? error.message
+    : typeof errorDetails?.message === 'string'
+      ? errorDetails.message
+      : typeof error === 'string'
+        ? error
+        : '';
+  const code = errorDetails?.code;
+  const status = errorDetails?.status;
+  const diagnostic = `${message} ${String(code ?? '')} ${String(status ?? '')}`.toLowerCase();
+  const statusLabel = typeof code === 'number'
+    ? `HTTP ${code}`
+    : typeof status === 'number'
+      ? `HTTP ${status}`
+      : typeof status === 'string'
+        ? status
+        : '';
 
-  if (error instanceof Error) {
-    const message = error.message;
-    // Check for specific keywords related to quota/rate limiting
-    if (message.includes('429') || /quota|rate limit|resource exhausted/i.test(message)) {
-      return "API quota exceeded. Please check your Google AI Studio plan and billing details, then try again later.";
-    }
+  if (/429|quota|rate limit|resource exhausted/i.test(diagnostic)) {
+    return "API quota exceeded. Please check your Google AI Studio plan and billing details, then try again later.";
   }
-  // Generic fallback for other errors
-  return `Failed to ${context.replace(/ing$/i, 'e')}. Please check your connection and try again.`;
+  if (/401|403|api_key_invalid|invalid api key|api key not valid|permission_denied|unauthenticated/i.test(diagnostic)) {
+    return "Gemini rejected the configured API key. Verify API_KEY is set for this deployment and that the Gemini API is enabled.";
+  }
+  if (/failed to fetch|networkerror|network request failed|fetch failed|enotfound|econn|err_network/i.test(diagnostic)) {
+    return `Could not reach Gemini while ${context}. Check your connection and try again.`;
+  }
+
+  const statusDetail = statusLabel ? ` (${statusLabel})` : '';
+  return `Gemini request failed while ${context}${statusDetail}. Please try again.`;
 }
 
 

@@ -75,12 +75,18 @@ Follow these steps to get the development environment running on your local mach
 
 3.  **Set Up Environment Variables:**
     The application requires a Google Gemini API key to function.
-    1.  Create a new file named `.env` in the root directory. You can do this by copying the example file if one exists, or creating it manually.
+    1.  Create a new file named `.env` in the root directory by copying `.env.example`.
     2.  Open the new `.env` file and add your API key:
         ```
-        API_KEY="YOUR_GEMINI_API_KEY"
+        API_KEY=replace_with_your_gemini_api_key
         ```
-        Replace `"YOUR_GEMINI_API_KEY"` with your actual key.
+        Replace the placeholder with your actual key.
+
+### Deployment (Vercel)
+
+Set `API_KEY` in the Vercel project's **Settings → Environment Variables** for each environment you deploy (at minimum **Production**), then redeploy so Vite can include it at build time. Vercel's environment variables are managed separately from GitHub Actions secrets.
+
+The current frontend sends Gemini requests directly from the browser, so the build-time API key is present in the client bundle. Restrict the key in Google AI Studio by allowed referrers and APIs; use a server-side proxy if the key must remain confidential.
 
 ### Running the Application
 
