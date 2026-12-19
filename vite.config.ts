@@ -8,11 +8,11 @@ export default defineConfig(({ mode }) => {
   // Replaced `process.cwd()` with `''` to work around a TypeScript type definition issue.
   // `loadEnv` correctly resolves an empty path to the current working directory.
   const env = loadEnv(mode, '', '');
+  const apiKey = env.VITE_API_KEY?.trim() || env.API_KEY?.trim() || '';
   return {
     plugins: [react()],
     define: {
-      // This makes the API_KEY from your .env file available as process.env.API_KEY
-      'process.env.API_KEY': JSON.stringify(env.API_KEY)
+      'process.env.API_KEY': JSON.stringify(apiKey)
     }
   }
 })

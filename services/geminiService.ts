@@ -1,11 +1,18 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import type { DestinationSuggestion, TravelPlan, ItineraryStyle, CostBreakdown, DailyPlan, ItineraryLocation, PackingListCategory, CurrencyInfo } from '../types';
 
-if (!process.env.API_KEY) {
-  throw new Error("API_KEY environment variable is not set");
-}
+let ai: GoogleGenAI | null = null;
 
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("Gemini API key is not configured. Set VITE_API_KEY or API_KEY in the build environment, then redeploy.");
+  }
+  if (!ai) {
+    ai = new GoogleGenAI({ apiKey });
+  }
+  return ai;
+}
 
 // --- Persistent Caching Mechanism ---
 const CACHE_PREFIX = 'shawshank-travel-cache:';
@@ -99,38 +106,105 @@ cleanupExpiredCache();
  */
 function parseApiError(error: unknown, context: string): string {
   const errorDetails = typeof error === 'object' && error !== null
-    ? error as { message?: unknown; code?: unknown; status?: unknown }
+    ? error as Record<string, unknown>
     : undefined;
-  const message = error instanceof Error
+  const nestedError = errorDetails?.error && typeof errorDetails.error === 'object'
+    ? errorDetails.error as Record<string, unknown>
+    : undefined;
+  const nestedMessage = typeof nestedError?.message === 'string' ? nestedError.message : '';
+  let message = error instanceof Error
     ? error.message
     : typeof errorDetails?.message === 'string'
       ? errorDetails.message
       : typeof error === 'string'
         ? error
-        : '';
-  const code = errorDetails?.code;
-  const status = errorDetails?.status;
-  const diagnostic = `${message} ${String(code ?? '')} ${String(status ?? '')}`.toLowerCase();
+        : nestedMessage;
+  if ((!message || message === '[object Object]') && nestedMessage) {
+    message = nestedMessage;
+  }
+  let code = errorDetails?.code ?? nestedError?.code;
+  let status = errorDetails?.status ?? nestedError?.status;
+
+  const jsonStart = message.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const payload = JSON.parse(message.slice(jsonStart)) as { error?: { code?: unknown; message?: unknown; status?: unknown } };
+      if (payload.error) {
+        message = typeof payload.error.message === 'string' ? payload.error.message : message;
+        code = payload.error.code ?? code;
+        status = payload.error.status ?? status;
+      }
+    } catch {
+      // Keep the original message when it is not a JSON error payload.
+    }
+  }
+
+  const safeMessage = message
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted API key]')
+    .replace(/([?&](?:key|api_key)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ')
+    .slice(0, 500);
+  const diagnostic = `${safeMessage} ${String(code ?? '')} ${String(status ?? '')}`.toLowerCase();
   const statusLabel = typeof code === 'number'
     ? `HTTP ${code}`
     : typeof status === 'number'
       ? `HTTP ${status}`
       : typeof status === 'string'
-        ? status
+        ? status.slice(0, 80)
         : '';
 
+  if (safeMessage.startsWith('Gemini API key is not configured.')) {
+    return safeMessage;
+  }
+  if (
+    safeMessage.startsWith(`Gemini blocked the response while ${context}`)
+    || safeMessage.startsWith(`Gemini returned no text while ${context}`)
+  ) {
+    return safeMessage;
+  }
   if (/429|quota|rate limit|resource exhausted/i.test(diagnostic)) {
     return "API quota exceeded. Please check your Google AI Studio plan and billing details, then try again later.";
   }
   if (/401|403|api_key_invalid|invalid api key|api key not valid|permission_denied|unauthenticated/i.test(diagnostic)) {
-    return "Gemini rejected the configured API key. Verify API_KEY is set for this deployment and that the Gemini API is enabled.";
+    return "Gemini rejected the API key or lacks access. Verify VITE_API_KEY or API_KEY is configured and that the Gemini API is enabled.";
   }
   if (/failed to fetch|networkerror|network request failed|fetch failed|enotfound|econn|err_network/i.test(diagnostic)) {
     return `Could not reach Gemini while ${context}. Check your connection and try again.`;
   }
 
   const statusDetail = statusLabel ? ` (${statusLabel})` : '';
-  return `Gemini request failed while ${context}${statusDetail}. Please try again.`;
+  const messageDetail = safeMessage ? `: ${safeMessage}` : '';
+  return `Gemini request failed while ${context}${statusDetail}${messageDetail}. Please try again.`;
+}
+
+function getResponseText(
+  response: {
+    text?: string;
+    promptFeedback?: { blockReason?: string };
+    candidates?: Array<{ finishReason?: string }>;
+  },
+  context: string,
+): string {
+  const text = response.text?.trim();
+  if (text) {
+    return text;
+  }
+
+  const blockReason = response.promptFeedback?.blockReason;
+  if (blockReason) {
+    throw new Error(`Gemini blocked the response while ${context} (reason: ${blockReason}).`);
+  }
+
+  const finishReason = response.candidates?.[0]?.finishReason;
+  if (finishReason) {
+    const advice = finishReason === 'MAX_TOKENS'
+      ? ' Try a shorter trip or shorter notes.'
+      : ' Try simplifying the request.';
+    throw new Error(`Gemini returned no text while ${context} (finish reason: ${finishReason}).${advice}`);
+  }
+
+  throw new Error(`Gemini returned no text while ${context}.`);
 }
 
 
@@ -316,7 +390,7 @@ export async function getDirectCountryInfo(countryName: string): Promise<{ descr
   }
   
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: "gemini-2.5-flash",
       contents: `You are an expert travel agent. For the country "${countryName}", provide:
 1. A short, compelling description of why it's a good travel destination (2-3 sentences).
@@ -331,7 +405,7 @@ Return the data in the specified JSON format.`,
       },
     });
 
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, `getting information for ${countryName}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -347,7 +421,7 @@ export async function getTravelSuggestions(budget: string, timeOfYear: string, c
   }
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: `You are an expert travel agent. Suggest 5-7 diverse countries for a traveler from India with the following preferences:
 - Budget: ${budget}
@@ -367,7 +441,7 @@ Return the data as an array in the specified JSON format. Ensure all fields are 
         responseSchema: travelSuggestionsSchema,
       },
     });
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, 'getting travel suggestions'));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -383,7 +457,7 @@ export async function getOffBeatSuggestions(): Promise<DestinationSuggestion[]> 
   }
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: `You are a seasoned traveler who loves finding hidden gems. Suggest 5-7 unique, off-the-beaten-path countries that are great for adventurous travelers from India. Avoid overly common tourist destinations.
 
@@ -400,7 +474,7 @@ Return the data as an array in the specified JSON format. Ensure all fields are 
         responseSchema: travelSuggestionsSchema,
       },
     });
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, 'getting off-beat travel suggestions'));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -437,7 +511,7 @@ The plan should include:
 Return a single JSON object matching the provided schema.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -445,7 +519,7 @@ Return a single JSON object matching the provided schema.`;
         responseSchema: travelPlanSchema,
       },
     });
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, `creating a travel plan for ${destination}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -483,7 +557,7 @@ The plan must include:
 Return a single JSON object matching the provided schema.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -491,7 +565,7 @@ Return a single JSON object matching the provided schema.`;
         responseSchema: travelPlanSchema,
       },
     });
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, `creating a comprehensive travel plan for ${destination}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -534,7 +608,7 @@ CRITICAL: You must preserve the 'userNotes' field on each day's plan. If you mod
 Return the complete, updated travel plan as a single JSON object matching the provided schema. It must include all parts: itinerary, optimizationSuggestions, officialLinks, and cityAccommodationCosts.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -542,7 +616,7 @@ Return the complete, updated travel plan as a single JSON object matching the pr
         responseSchema: travelPlanSchema,
       },
     });
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, `rebuilding the travel plan for ${destination}`));
     return data;
   } catch (error) {
     throw new Error(parseApiError(error, `rebuilding the travel plan for ${destination}`));
@@ -565,7 +639,7 @@ Be specific and practical.
 Return the packing list as an array of categories in the specified JSON format.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -573,7 +647,7 @@ Return the packing list as an array of categories in the specified JSON format.`
         responseSchema: packingListSchema,
       },
     });
-    const data = JSON.parse(response.text.trim());
+    const data = JSON.parse(getResponseText(response, `generating a packing list for ${destination}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
